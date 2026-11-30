@@ -66,6 +66,9 @@ const toWindow = (event) => {
 };
 // The library changed: the plugin pages and background scripts using it read it again.
 const libraryChanged = () => toWindow({ type: 'library-changed' });
+// A document followed to where it was moved outside 页间 takes its papers' files along.
+workspace.onMoved = (from, to) =>
+  void library.moved(workspace, from, to).then(libraryChanged, () => {});
 // Plugins' tools for other AI tools on this computer, over MCP (electron/plugin-mcp.cjs). Off
 // until the reader turns it on; its address keeps the same secret and port from then on. A call
 // is answered by the plugin's background script in the window (src/plugins/runtime.ts).
@@ -784,6 +787,25 @@ app
           return workspace.document(payload.path);
         case 'save-data':
           return workspace.saveData(payload);
+        // Files moved or renamed outside 页间 (electron/moved-files.cjs).
+        case 'documents-follow':
+          return workspace.followDocuments(payload);
+        case 'document-relink':
+          return workspace.relinkDocument(payload);
+        case 'document-not-moved':
+          return workspace.notMoved(payload);
+        case 'choose-document': {
+          const r = await dialog.showOpenDialog(win, {
+            properties: ['openFile'],
+            title: '选择文件现在的位置',
+            defaultPath: workspace.root,
+          });
+          if (r.canceled || !r.filePaths[0]) return null;
+          const relative = path.relative(workspace.root, await fs.realpath(r.filePaths[0]));
+          if (!relative || relative.split(path.sep)[0] === '..' || path.isAbsolute(relative))
+            throw Error('请选择当前项目里的文件');
+          return relative.split(path.sep).join('/');
+        }
         case 'save-session':
           return workspace.saveSession(payload);
         case 'save-source':

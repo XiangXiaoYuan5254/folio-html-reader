@@ -75,6 +75,12 @@ export type OpenDocument = {
   future: Annotation[][];
   // Set when a source save fails (e.g. the file changed on disk); cleared by a save or reload.
   autosavePaused?: boolean;
+  // The file isn't where it was and can't be followed for certain; the files it may be.
+  missing?: string[];
+  // Its latest notes couldn't be saved.
+  unsaved?: boolean;
+  // A file without notes: the missing documents it may be, and where each was.
+  was?: { id: string; path: string }[];
 };
 // An automatic copy of an HTML file, taken before a source save or restore replaced it.
 export type BackupEntry = { name: string; time: number; size: number; restore: boolean };

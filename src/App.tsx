@@ -58,6 +58,7 @@ import { Dialog } from './components/Dialog';
 import type { DialogOptions } from './components/Dialog';
 import { IconButton } from './components/IconButton';
 import { restorablePaths, useDocuments } from './hooks/useDocuments';
+import { MovedBar } from './components/MovedBar';
 import { useFocusMode } from './hooks/useFocusMode';
 import { ReadingStatus } from './components/ReadingStatus';
 import { ProjectPicker } from './components/ProjectPicker';
@@ -878,11 +879,11 @@ export default function App() {
       if (autosave) await model.saveAll(docs.map((d) => d.id));
       await assistant.flush();
       await lessonRef.current?.tutor.saveNow().catch(() => {});
-      const unsaved = await model.flush().then(
+      const ids = new Set(docs.map((d) => d.id));
+      const unsaved = await model.flush([...ids]).then(
         () => '',
         (e) => errorText(e),
       );
-      const ids = new Set(docs.map((d) => d.id));
       const dirty = model.docsRef.current.filter((d) => ids.has(d.id) && d.draft !== d.source);
       if (!dirty.length && !unsaved) return action();
       const edits = dirty.length
@@ -902,6 +903,34 @@ export default function App() {
   async function refresh() {
     assistant.forgetText();
     setWorkspace(await invoke<WorkspaceInfo>('tree'));
+    await followMoved();
+  }
+  // Open documents go along when their files are moved or renamed outside Folio.
+  async function followMoved() {
+    if (!isDesktop) return;
+    const moved = await model.follow();
+    if (!autosave) return;
+    for (const d of model.docsRef.current)
+      if (moved.includes(d.id) && d.draft !== d.source)
+        model.save(d.id).catch((e) => onError('自动保存失败：' + (e as Error).message));
+  }
+  // The reader says which file a missing document is now. `id` is the document, and `from`
+  // where it was.
+  async function relinkDocument(id: string, from: string, path: string) {
+    const replaced = await model.relink(id, from, path);
+    if (replaced)
+      setSplit((s) => {
+        if (!s || (s.left !== replaced && s.right !== replaced)) return s;
+        const left = s.left === replaced ? id : s.left;
+        const right = s.right === replaced ? id : s.right;
+        return left === right ? null : { left, right };
+      });
+    notify('已接上原来的批注');
+    setWorkspace(await invoke<WorkspaceInfo>('tree'));
+  }
+  async function chooseMoved(d: OpenDocument) {
+    const path = await invoke<string | null>('choose-document');
+    if (path) await relinkDocument(d.id, d.path, path);
   }
   function restoreSplit(w: WorkspaceInfo) {
     const saved = w.session?.split;
@@ -1188,7 +1217,7 @@ export default function App() {
         danger: true,
         confirmLabel: `移到${trashName}`,
         onConfirm: async () => {
-          await model.flush();
+          await model.flush(affected.map((d) => d.id));
           setWorkspace(await invoke('trash', { path }));
           affected.forEach((d) => closeDocument(d.id));
         },
@@ -1232,7 +1261,7 @@ export default function App() {
         if (!name) throw Error('名称不能为空');
         if (rename && name.includes('/')) throw Error('重命名不能包含 /，请使用移动操作');
         const target = create ? (path ? path + '/' : '') + name : rename ? parent + name : name;
-        await model.flush();
+        await model.flush([]);
         if (create) {
           // A name already taken gets a number instead; say which.
           const made = await invoke<WorkspaceInfo & { created: string }>('create', {
@@ -1253,7 +1282,10 @@ export default function App() {
     });
   }
   async function relocate(from: string, to: string) {
-    await model.flush();
+    const affected = model.docsRef.current.filter(
+      (d) => d.path === from || d.path.startsWith(from + '/'),
+    );
+    await model.flush(affected.map((d) => d.id));
     setWorkspace(await invoke('move', { from, to }));
     model.move(from, to);
   }
@@ -2351,9 +2383,18 @@ export default function App() {
                     </div>
                   ) : null}
                   {paneDoc ? (
+                    <MovedBar
+                      doc={paneDoc}
+                      onLink={(id, from, path) => run(() => relinkDocument(id, from, path))}
+                      onChoose={() => run(() => chooseMoved(paneDoc))}
+                      onNot={(was) => run(() => model.notMoved(paneDoc.id, was))}
+                    />
+                  ) : null}
+                  {paneDoc ? (
                     <DocumentReader
                       key={paneDoc.id}
-                      live={mode === 'source'}
+                      // A missing file can't be loaded, but its text is still here to read.
+                      live={mode === 'source' || (!!paneDoc.missing && !!paneDoc.source)}
                       override={mode === 'source' && paneDoc.id === doc.id ? aiPreview : null}
                       inspect={mode === 'source' && inspecting}
                       ref={(handle) => {

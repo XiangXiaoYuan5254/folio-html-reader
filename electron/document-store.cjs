@@ -73,26 +73,44 @@ async function backup(file, atomicWrite) {
 async function writeIndex(dir, index, atomicWrite) {
   await atomicWrite(indexPath(dir), JSON.stringify(index, null, 2));
 }
+// Copies a document's notes and conversations from beside its file to another folder.
+async function carry(from, to, id, atomicWrite) {
+  const own = {
+    documents: (name) => name === `${id}.json`,
+    ai: (name) =>
+      name === `${id}.json` || name === `edit-${id}.json` || name.startsWith(`pair-${id}+`),
+  };
+  for (const [kind, owns] of Object.entries(own)) {
+    const dir = path.join(from, '.html-reader', kind);
+    const names = await fs.readdir(dir).catch((e) => {
+      if (e.code === 'ENOENT') return [];
+      throw e;
+    });
+    for (const name of names.filter(owns))
+      await atomicWrite(
+        path.join(to, '.html-reader', kind, name),
+        await fs.readFile(path.join(dir, name)),
+      );
+  }
+}
+// Keeps what a document's record says of its content up to date, which is how its file is
+// known again after being moved. A folder that can't be written to just goes without.
+async function restamp(workspace, full, stamp, atomicWrite) {
+  const dir = path.dirname(full);
+  const local = await readIndex(dir, workspace);
+  const entry = local.files[path.basename(full)];
+  if (!entry || (entry.hash === stamp.hash && entry.size === stamp.size)) return;
+  Object.assign(entry, stamp);
+  if (dir !== workspace.root) await writeIndex(dir, local, atomicWrite).catch(() => {});
+}
 // The document's immediate directory owns its data; workspace roots only keep
 // aliases/session state. Legacy ancestor records are imported exactly once.
-async function locate(workspace, full, version, atomicWrite) {
+// `stamp` is the file's content: its hash and size.
+async function locate(workspace, full, stamp, atomicWrite) {
   const dir = path.dirname(full),
     name = path.basename(full);
   const local = await readIndex(dir, workspace);
   let entry = local.files[name];
-  if (!entry) {
-    for (const [old, candidate] of Object.entries(local.files)) {
-      if (
-        path.basename(old) === old &&
-        candidate.hash === version &&
-        !(await fs.stat(path.join(dir, old)).catch(() => null))
-      ) {
-        entry = candidate;
-        delete local.files[old];
-        break;
-      }
-    }
-  }
   const sources = [];
   for (let ancestor = dir; ; ancestor = path.dirname(ancestor)) {
     const index = ancestor === dir ? local : await readIndex(ancestor, workspace);
@@ -102,7 +120,7 @@ async function locate(workspace, full, version, atomicWrite) {
       sources.push({ dir: ancestor, entry: candidate });
     if (path.dirname(ancestor) === ancestor) break;
   }
-  entry ||= { id: sources[0]?.entry.id || crypto.randomUUID(), hash: version };
+  entry ||= { id: sources[0]?.entry.id || crypto.randomUUID() };
   let stored = await readData(dir, entry.id);
   const imported = new Set(entry.imported || []);
   let changed = false;
@@ -125,11 +143,21 @@ async function locate(workspace, full, version, atomicWrite) {
     await backup(dataPath(dir, entry.id), atomicWrite);
     await atomicWrite(dataPath(dir, entry.id), JSON.stringify(stored.data, null, 2));
   }
-  const canonical = { ...entry, storage: 'adjacent', imported: [...imported] };
-  if (JSON.stringify(local.files[name]) !== JSON.stringify(canonical)) {
+  const { trashed, ...kept } = entry;
+  const canonical = { ...kept, ...stamp, storage: 'adjacent', imported: [...imported] };
+  const before = local.files[name];
+  if (
+    before?.storage !== canonical.storage ||
+    JSON.stringify(before.imported) !== JSON.stringify(canonical.imported)
+  ) {
     await backup(indexPath(dir), atomicWrite);
     local.files[name] = canonical;
     await writeIndex(dir, local, atomicWrite);
+  } else if (JSON.stringify(before) !== JSON.stringify(canonical)) {
+    // Only the content changed: no copy of the index is needed, and a folder that can't be
+    // written to can still be read.
+    local.files[name] = canonical;
+    await writeIndex(dir, local, atomicWrite).catch(() => {});
   }
   return { dir, entry: canonical, data: stored.data };
 }
@@ -142,11 +170,8 @@ async function relocate(workspace, src, dst, store, atomicWrite) {
   const newNext = oldDir === newDir ? oldNext : { ...newIndex, files: { ...newIndex.files } };
   delete oldNext.files[path.basename(src)];
   newNext.files[path.basename(dst)] = store.entry;
-  if (oldDir !== newDir) {
-    const stored = await readData(oldDir, store.entry.id);
-    if (stored.raw !== null) await atomicWrite(dataPath(newDir, store.entry.id), stored.raw);
-  }
-  // Prepare the note copy before moving the original; on an index write failure
+  if (oldDir !== newDir) await carry(oldDir, newDir, store.entry.id, atomicWrite);
+  // Prepare the copies before moving the original; on an index write failure
   // restore both the file location and its original index entries.
   await fs.rename(src, dst);
   try {
@@ -161,4 +186,14 @@ async function relocate(workspace, src, dst, store, atomicWrite) {
   if (workspace.root === oldDir) workspace.index = oldNext;
   if (workspace.root === newDir) workspace.index = newNext;
 }
-module.exports = { locate, relocate, dataPath, backup };
+module.exports = {
+  locate,
+  relocate,
+  carry,
+  restamp,
+  readIndex,
+  writeIndex,
+  readData,
+  dataPath,
+  backup,
+};

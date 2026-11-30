@@ -24,7 +24,10 @@ export function useDocuments(onError: (s: string) => void) {
   }
   const [saving, setSaving] = useState(0);
   const queue = useRef(Promise.resolve());
-  const failed = useRef<string | null>(null);
+  // Why each document's notes couldn't be saved, until they are.
+  const failed = useRef(new Map<string, string>());
+  // What each open document's notes were when last read or saved.
+  const saved = useRef(new Map<string, DocumentData>());
   const annotationGroups = useRef(new Map<string, string>());
   const pendingData = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   // Source saves run one at a time so each uses the version the previous one wrote.
@@ -48,13 +51,25 @@ export function useDocuments(onError: (s: string) => void) {
   function persist(id: string, data: DocumentData) {
     cancelPending(id);
     setSaving((n) => n + 1);
+    const path = docsRef.current.find((d) => d.id === id)?.path;
     queue.current = queue.current.then(async () => {
       try {
-        await invoke('save-data', { id, data });
-        failed.current = null;
+        await invoke('save-data', { id, path, data });
+        failed.current.delete(id);
+        if (docsRef.current.some((d) => d.id === id)) saved.current.set(id, data);
+        if (docsRef.current.some((d) => d.id === id && d.unsaved))
+          update(id, ({ unsaved, ...d }) => d);
       } catch (e) {
-        failed.current = (e as Error).message;
-        onError('保存失败：' + failed.current);
+        const d = docsRef.current.find((d) => d.id === id);
+        const before = saved.current.get(id);
+        // Where a missing file was read to doesn't matter.
+        if (d?.missing && before?.note === data.note && before.annotations === data.annotations)
+          return;
+        const { message } = e as Error;
+        failed.current.set(id, message);
+        // For a missing file, the bar over it says so from then on.
+        if (!d?.missing || !d.unsaved) onError('保存失败：' + message);
+        if (d && !d.unsaved) update(id, (d) => ({ ...d, unsaved: true }));
       } finally {
         setSaving((n) => n - 1);
       }
@@ -69,7 +84,7 @@ export function useDocuments(onError: (s: string) => void) {
       }
     });
   }
-  // Tabs with unsaved source edits, the active tab and `keep` (visible panes) stay open.
+  // Tabs with anything unsaved, the active tab and `keep` (visible panes) stay open.
   function evict(keep: (string | null)[]) {
     const excess = docsRef.current.length - maxOpenDocuments;
     if (excess <= 0) return;
@@ -77,7 +92,7 @@ export function useDocuments(onError: (s: string) => void) {
     // Never-viewed tabs rank -1, so they go first, in tab order (sort is stable).
     const closing = new Set(
       docsRef.current
-        .filter((d) => !pinned.has(d.id) && d.draft === d.source)
+        .filter((d) => !pinned.has(d.id) && d.draft === d.source && !failed.current.has(d.id))
         .sort((a, b) => viewed.current.indexOf(a.id) - viewed.current.indexOf(b.id))
         .slice(0, excess)
         .map((d) => d.id),
@@ -87,14 +102,81 @@ export function useDocuments(onError: (s: string) => void) {
     viewed.current = viewed.current.filter((id) => !closing.has(id));
     commit(docsRef.current.filter((d) => !closing.has(d.id)));
   }
-  async function flush() {
-    for (const id of pendingData.current.keys()) {
+  // Saves what is waiting and tries again what failed. Throws when the notes of one of `ids`
+  // couldn't be saved; another document's don't hold up what is done with these.
+  async function flush(ids: string[]) {
+    for (const id of new Set([...pendingData.current.keys(), ...failed.current.keys()])) {
       const doc = docsRef.current.find((d) => d.id === id);
       if (doc) persist(id, doc.data);
       else cancelPending(id);
     }
     await queue.current;
-    if (failed.current) throw Error(failed.current);
+    const message = ids.map((id) => failed.current.get(id)).find(Boolean);
+    if (message) throw Error(message);
+  }
+  // Open documents whose files were moved or renamed outside Folio keep their tabs, at the new
+  // path. Returns the ones that moved.
+  async function follow() {
+    const docs = docsRef.current.map(({ id, path }) => ({ id, path }));
+    if (!docs.length) return [];
+    const found = await invoke<{ id: string; path: string | null; likely: string[] }[]>(
+      'documents-follow',
+      { docs },
+    );
+    const moved: string[] = [];
+    for (const { id, path, likely } of found) {
+      const d = docsRef.current.find((d) => d.id === id);
+      if (!d) continue;
+      if (path === null) {
+        if (JSON.stringify(d.missing) !== JSON.stringify(likely))
+          update(id, (d) => ({ ...d, missing: likely }));
+      } else if (path !== d.path || d.missing) {
+        place(id, path);
+        moved.push(id);
+      }
+    }
+    return moved;
+  }
+  // Shows a document at the path its file is at now, and saves its notes there.
+  function place(id: string, path: string) {
+    update(id, ({ missing, autosavePaused, ...d }) => ({ ...d, path, preview: d.preview + 1 }));
+    persist(id, docsRef.current.find((d) => d.id === id)!.data);
+  }
+  // The reader says the missing document that was at `from` is the file at `path` now. A tab
+  // that had the file open, without notes, becomes the document's. Returns that tab's id.
+  async function relink(id: string, from: string, path: string) {
+    await flush([]);
+    const raw = await invoke<OpenDocument>('document-relink', { id, from, path });
+    const open = docsRef.current.find((d) => d.id === id);
+    const other = docsRef.current.find((d) => d.id !== id && d.path === raw.path);
+    const fresh = { ...raw, draft: raw.source, preview: 0, history: [], future: [] };
+    if (!open) saved.current.set(id, raw.data);
+    if (open) {
+      // Edits not saved yet stay, and are checked against the file when saved.
+      const edited = open.draft !== open.source;
+      if (other) commit(docsRef.current.filter((d) => d !== other));
+      update(id, (d) => ({
+        ...d,
+        ...(edited ? {} : { source: raw.source, draft: raw.source, version: raw.version }),
+      }));
+      place(id, raw.path);
+    } else if (other) commit(docsRef.current.map((d) => (d === other ? fresh : d)));
+    else commit([...docsRef.current, fresh]);
+    if (other) {
+      cancelPending(other.id);
+      failed.current.delete(other.id);
+      saved.current.delete(other.id);
+      viewed.current = viewed.current.filter((v) => v !== other.id);
+    }
+    setActive(id);
+    return other?.id;
+  }
+  // The reader says a file isn't the missing document `was`.
+  async function notMoved(id: string, was: string) {
+    const d = docsRef.current.find((d) => d.id === id);
+    if (!d) return;
+    await invoke('document-not-moved', { path: d.path, id: was });
+    update(id, (d) => ({ ...d, was: d.was?.filter((w) => w.id !== was) }));
   }
   async function open(path: string, activate = true, keep: (string | null)[] = []) {
     const existing = docsRef.current.find((d) => d.path === path);
@@ -103,8 +185,13 @@ export function useDocuments(onError: (s: string) => void) {
       return existing.id;
     }
     const raw = await invoke<OpenDocument>('document', { path });
-    // Another click may have completed the same read while IPC was in flight.
-    if (!docsRef.current.some((d) => d.id === raw.id)) {
+    // Another click may have completed the same read while IPC was in flight, or the file is
+    // an open document's that was just moved here.
+    const open = docsRef.current.find((d) => d.id === raw.id);
+    if (open) {
+      if (open.path !== raw.path) await follow();
+    } else {
+      saved.current.set(raw.id, raw.data);
       commit([
         ...docsRef.current,
         { ...raw, draft: raw.source, preview: 0, history: [], future: [] },
@@ -195,8 +282,9 @@ export function useDocuments(onError: (s: string) => void) {
     if (!d || d.source === d.draft) return;
     setSaving((n) => n + 1);
     try {
-      const result = await invoke<{ version: string }>('save-source', {
+      const result = await invoke<{ version: string; path: string }>('save-source', {
         path: d.path,
+        id,
         source: d.draft,
         version: d.version,
       });
@@ -204,6 +292,7 @@ export function useDocuments(onError: (s: string) => void) {
         ...current,
         source: d.draft,
         version: result.version,
+        path: result.path,
         preview: current.preview + 1,
         autosavePaused: false,
       }));
@@ -239,8 +328,9 @@ export function useDocuments(onError: (s: string) => void) {
   async function reload(id: string) {
     const d = docsRef.current.find((d) => d.id === id);
     if (!d) return;
-    await flush();
+    await flush([id]);
     const raw = await invoke<OpenDocument>('document', { path: d.path });
+    saved.current.set(id, raw.data);
     update(id, (current) => ({
       ...raw,
       draft: raw.source,
@@ -251,13 +341,16 @@ export function useDocuments(onError: (s: string) => void) {
   }
   function close(id: string) {
     const next = docsRef.current.filter((d) => d.id !== id);
+    failed.current.delete(id);
+    saved.current.delete(id);
     commit(next);
     viewed.current = viewed.current.filter((v) => v !== id);
     if (active === id) setActive(next.at(-1)?.id || '');
   }
   function clear() {
     // A save that failed in the previous project says nothing about the next one.
-    failed.current = null;
+    failed.current.clear();
+    saved.current.clear();
     commit([]);
     viewed.current = [];
     setActive('');
@@ -290,6 +383,9 @@ export function useDocuments(onError: (s: string) => void) {
     close,
     clear,
     move,
+    follow,
+    relink,
+    notMoved,
     flush,
     saving: !!saving,
   };

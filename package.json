@@ -44,6 +44,7 @@
     "test:new-file": "npm run build && node tests/new-file.e2e.mjs",
     "test:companion-prompt": "npm run build && node tests/companion-prompt.e2e.mjs",
     "test:storage": "npm run build && node tests/storage.e2e.mjs",
+    "test:moved-files": "node --test tests/moved-files.test.cjs && npm run build && node tests/moved-files.e2e.mjs",
     "test:ai-live": "npm run build && node tests/ai-live.mjs",
     "test:board-attachments": "npm run build && node tests/board-attachments.e2e.mjs",
     "test:windows": "node tests/windows.e2e.mjs",

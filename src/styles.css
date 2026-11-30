@@ -1385,6 +1385,27 @@ button.brand {
   margin-left: auto;
   font-size: 10px;
 }
+.moved-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 36px;
+  padding: 4px 14px;
+  font-size: 12.5px;
+  color: var(--text-3);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line-soft);
+}
+.moved-bar > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.moved-bar > .link-button {
+  flex-shrink: 0;
+}
 .source-editor {
   flex: 1;
   min-height: 0;

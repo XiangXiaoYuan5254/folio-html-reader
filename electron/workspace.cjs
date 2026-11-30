@@ -2,8 +2,10 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const documentStore = require('./document-store.cjs');
+const movedFiles = require('./moved-files.cjs');
 const backups = require('./backups.cjs');
 const hash = (text) => crypto.createHash('sha256').update(text).digest('hex');
+const stampOf = (content) => ({ hash: hash(content), size: Buffer.byteLength(content) });
 const hidden = new Set(['node_modules', 'dist', 'release', 'build', 'coverage']);
 const {
   isHtml,
@@ -155,6 +157,7 @@ class Workspace {
       this.meta = meta;
       this.token = crypto.randomUUID();
       this.index = index;
+      await this.followSession().catch(() => {});
       // Old backups are cleaned in the background, so opening a project is not delayed.
       backups.pruneAll(path.join(meta, 'backups')).catch(() => {});
       pruneBoardSounds(meta).catch(() => {});
@@ -177,10 +180,15 @@ class Workspace {
     try {
       real = await fs.realpath(full);
     } catch (e) {
-      if (e.code === 'ENOENT' && !(await fs.stat(this.root).catch(() => null)))
-        throw Error('项目文件夹已被移动或删除');
-      if (!create || e.code !== 'ENOENT') throw e;
-      real = path.join(await fs.realpath(path.dirname(full)), path.basename(full));
+      if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e;
+      if (!(await fs.stat(this.root).catch(() => null))) throw Error('项目文件夹已被移动或删除');
+      const gone = (what) =>
+        Object.assign(Error(`找不到「${what}」，它可能已被移动或删除`), { code: e.code });
+      if (!create || e.code !== 'ENOENT') throw gone(relative);
+      const parent = await fs.realpath(path.dirname(full)).catch(() => {
+        throw gone(path.dirname(rel).split(path.sep).join('/'));
+      });
+      real = path.join(parent, path.basename(full));
     }
     if (real !== this.root && !real.startsWith(this.root + path.sep))
       throw Error('不能访问项目外的链接');
@@ -255,44 +263,167 @@ class Workspace {
     await atomicWrite(path.join(this.meta, 'workspace.json'), JSON.stringify(this.index, null, 2));
   }
   async document(relative) {
+    return this.serial(() => this.readDocument(relative));
+  }
+  async readDocument(relative) {
+    const kind = kindOf(relative);
+    if (!kind) throw Error(unsupported(relative));
+    const full = await this.resolve(relative);
+    const bytes = await fs.readFile(full);
+    const source = kind === 'html' || kind === 'markdown' ? bytes.toString('utf8') : '';
+    const stamp = stampOf(bytes);
+    const { entry, data } = await this.identify(relative, full, stamp);
+    const alias = this.index.files[relative];
+    if (alias?.id !== entry.id || alias.storage !== 'adjacent') {
+      await documentStore.backup(path.join(this.meta, 'workspace.json'), atomicWrite);
+      this.index.files[relative] = { id: entry.id, ...stamp, storage: 'adjacent' };
+      await movedFiles.forget(this, entry.id, relative);
+      await this.persistIndex();
+    } else {
+      const { hash, size, trashed } = alias;
+      Object.assign(alias, stamp);
+      delete alias.trashed;
+      const dropped = await movedFiles.forget(this, entry.id, relative);
+      if (dropped || trashed || hash !== stamp.hash || size !== stamp.size)
+        await this.persistIndex().catch(() => {});
+    }
+    const was = await movedFiles.maybeWas(this, relative, entry).catch(() => []);
+    return {
+      path: relative,
+      id: entry.id,
+      kind,
+      source,
+      version: stamp.hash,
+      data: mergeLegacyComments(data),
+      ...(was.length ? { was } : {}),
+    };
+  }
+  // A file's record and what's kept for it; a file moved here outside Folio brings its own.
+  async identify(relative, full, stamp) {
+    await movedFiles.reclaim(this, relative, stamp, atomicWrite).catch(() => {});
+    return documentStore.locate(this, full, stamp, atomicWrite);
+  }
+  // Where a document's file is, followed there if it was moved outside Folio: `path`, or null
+  // with the files it may be. `shown` is where the reader has it. A folder copied outside Folio
+  // has the same documents, so one missing from there is looked for before its copy is used.
+  async track(id, shown) {
+    const entry = this.index.files[shown];
+    const last = entry?.id === id ? { was: shown, entry } : null;
+    if (!last || (await movedFiles.present(this, shown))) {
+      const at = await movedFiles.pathOf(this, id, shown);
+      if (at) return { path: at, likely: [] };
+    }
+    const found = await movedFiles.find(this, id, last || {});
+    if (found.path) await movedFiles.adopt(this, id, found.was, found.path, atomicWrite);
+    return found;
+  }
+  // The folder a document's notes and conversations are kept in. While its file can't be
+  // found, they stay where they were, and go along once it is.
+  async homeOf(id, shown) {
+    const paths = movedFiles.pathsOf(this, id);
+    if (!paths.length) throw Error('文档不属于当前项目');
+    const was = paths.includes(shown) ? shown : (await movedFiles.pathOf(this, id)) || paths.at(-1);
+    if ((await movedFiles.recordAt(this, was))?.id === id) return movedFiles.folderOf(this, was);
+    const { path: now } = await this.track(id, was);
+    if (!now) throw Error(`找不到「${was}」，它可能已被移动或删除`);
+    return path.dirname(await this.resolve(now));
+  }
+  // The documents open in Folio, each with where its file is now. Their records are kept to
+  // what the files say, so one changed outside Folio is still known when it moves.
+  async followDocuments({ docs }) {
     return this.serial(async () => {
-      const kind = kindOf(relative);
-      if (!kind) throw Error(unsupported(relative));
-      const full = await this.resolve(relative);
-      const bytes = await fs.readFile(full);
-      const source = kind === 'html' || kind === 'markdown' ? bytes.toString('utf8') : '';
-      const version = hash(bytes);
-      const store = await documentStore.locate(this, full, version, atomicWrite);
-      const entry = store.entry;
-      const data = store.data;
-      if (
-        this.index.files[relative]?.id !== entry.id ||
-        this.index.files[relative]?.storage !== 'adjacent'
-      ) {
-        await documentStore.backup(path.join(this.meta, 'workspace.json'), atomicWrite);
-        this.index.files[relative] = { id: entry.id, hash: entry.hash, storage: 'adjacent' };
-        await this.persistIndex();
+      if (!Array.isArray(docs)) throw Error('无效的文档列表');
+      if (!(await fs.stat(this.root).catch(() => null))) return [];
+      const found = [];
+      for (const { id, path: shown } of docs.slice(0, 100)) {
+        if (!movedFiles.pathsOf(this, id).length) continue;
+        // What can't be told just now is left as it is.
+        try {
+          const { path: now, likely } = await this.track(id, shown);
+          found.push({ id, path: now, likely });
+          if (now) await this.restamp(now, await movedFiles.stampOf(await this.resolve(now)));
+        } catch {}
       }
-      return {
-        path: relative,
-        id: entry.id,
-        kind,
-        source,
-        version,
-        data: mergeLegacyComments(data),
-      };
+      return found;
     });
   }
-  async saveData({ id, data }) {
+  async restamp(relative, stamp) {
+    const entry = this.index.files[relative];
+    if (!entry || (entry.hash === stamp.hash && entry.size === stamp.size)) return;
+    await documentStore.restamp(this, await this.resolve(relative), stamp, atomicWrite);
+    Object.assign(entry, stamp);
+    await this.persistIndex();
+  }
+  // The reader says which file the missing document that was at `from` is now. One that is
+  // back there stays.
+  async relinkDocument({ id, from, path: relative }) {
     return this.serial(async () => {
-      const relative = Object.keys(this.index.files).find((p) => this.index.files[p].id === id);
-      if (!relative) throw Error('文档不属于当前项目');
+      const paths = movedFiles.pathsOf(this, id);
+      if (!paths.length) throw Error('文档不属于当前项目');
+      const was = paths.includes(from) ? from : paths.at(-1);
       const full = await this.resolve(relative);
+      const back = await movedFiles.present(this, was);
+      if (!back) {
+        if (kindOf(relative) !== kindOf(was)) throw Error('请选择同一类型的文件');
+        const record = await movedFiles.recordAt(this, relative);
+        if (
+          record &&
+          record.id !== id &&
+          !(await movedFiles.blank(this, path.dirname(full), record.id))
+        )
+          throw Error(`「${path.basename(full)}」已有自己的批注、对话或历史版本，请选择其他文件`);
+        await movedFiles.adopt(this, id, was, relative, atomicWrite);
+      }
+      return this.readDocument(back ? was : relative);
+    });
+  }
+  // The reader says a file isn't a missing document it may have been.
+  async notMoved({ path: relative, id }) {
+    return this.serial(async () => {
+      if (!movedFiles.pathsOf(this, id).length) throw Error('文档不属于当前项目');
+      const dir = path.dirname(await this.resolve(relative));
+      const index = await documentStore.readIndex(dir, this);
+      const entry = index.files[path.basename(relative)];
+      if (!entry) throw Error('请重新打开文档');
+      entry.not = [...new Set([...(entry.not || []), id])].slice(-50);
+      await documentStore.writeIndex(dir, index, atomicWrite);
+      return true;
+    });
+  }
+  // Documents that were open and have moved since are opened where they are now.
+  async followSession() {
+    const paths = this.index.session?.paths;
+    if (!Array.isArray(paths)) return;
+    const now = new Map();
+    for (const relative of paths) {
+      const id = this.index.files[relative]?.id;
+      if (!id || (await movedFiles.present(this, relative))) continue;
+      const found = await this.track(id);
+      if (found.path) now.set(relative, found.path);
+    }
+    if (!now.size) return;
+    this.mapSession((p) => now.get(p) || p);
+    await this.persistIndex();
+  }
+  mapSession(to) {
+    const { session } = this.index;
+    if (!session) return;
+    this.index.session = {
+      paths: session.paths.map(to),
+      active: to(session.active),
+      ...(session.split
+        ? { split: { left: to(session.split.left), right: to(session.split.right) } }
+        : {}),
+    };
+  }
+  async saveData({ id, path: shown, data }) {
+    return this.serial(async () => {
+      const dir = await this.homeOf(id, shown);
       if (data.version !== 1 || !Array.isArray(data.annotations) || typeof data.note !== 'string')
         throw Error('无效的批注数据');
       const json = JSON.stringify(mergeLegacyComments(data), null, 2);
       if (json.length > 30_000_000) throw Error('批注数据过大');
-      await atomicWrite(documentStore.dataPath(path.dirname(full), id), json);
+      await atomicWrite(documentStore.dataPath(dir, id), json);
       return true;
     });
   }
@@ -304,24 +435,25 @@ class Workspace {
     const edit = /^edit:([\w-]+)$/.exec(key);
     const pair = /^pair:([\w-]+)\+([\w-]+)$/.exec(key);
     const ids = edit ? [edit[1]] : pair ? [pair[1], pair[2]] : [key];
-    const relative = ids.map((id) =>
-      Object.keys(this.index.files).find((p) => this.index.files[p].id === id),
-    );
-    if (relative.some((r) => !r)) throw Error('文档不属于当前项目');
-    const full = await this.resolve(relative[0]);
+    if (ids.some((id) => !movedFiles.pathsOf(this, id).length)) throw Error('文档不属于当前项目');
+    const dir = await this.homeOf(ids[0]);
     const name = edit
       ? `edit-${ids[0]}.json`
       : pair
         ? `pair-${ids[0]}+${ids[1]}.json`
         : `${key}.json`;
-    return path.join(path.dirname(full), '.html-reader', 'ai', name);
+    return path.join(dir, '.html-reader', 'ai', name);
+  }
+  // Where a document is, or was when its file is missing.
+  async lastPath(id) {
+    const at = await movedFiles.pathOf(this, id).catch(() => null);
+    return at || movedFiles.pathsOf(this, id).at(-1);
   }
   // The conversations a document had with others read beside it (pair-<id>+<id>.json, beside
   // the first of the two): the other document and each conversation's title.
   async aiPairs({ id }) {
     return this.serial(async () => {
       const files = this.index.files;
-      const pathOf = (doc) => Object.keys(files).find((p) => files[p].id === doc);
       const found = [];
       for (const dir of new Set(Object.keys(files).map((p) => path.dirname(p)))) {
         const base = dir === '.' ? this.root : await this.resolve(dir).catch(() => null);
@@ -329,7 +461,8 @@ class Workspace {
         const folder = path.join(base, '.html-reader', 'ai');
         for (const name of await fs.readdir(folder).catch(() => [])) {
           const m = /^pair-([\w-]+)\+([\w-]+)\.json$/.exec(name);
-          const other = m && (m[1] === id || m[2] === id) && pathOf(m[1] === id ? m[2] : m[1]);
+          const other =
+            m && (m[1] === id || m[2] === id) && (await this.lastPath(m[1] === id ? m[2] : m[1]));
           if (!other) continue;
           try {
             const data = JSON.parse(await fs.readFile(path.join(folder, name), 'utf8'));
@@ -450,8 +583,10 @@ class Workspace {
     await fs.rm(this.noteImagePath(name), { force: true });
     return true;
   }
-  async saveSource({ path: relative, source, version }) {
+  // With its id, a document whose file was just moved is saved where it is now.
+  async saveSource({ path: shown, id, source, version }) {
     return this.serial(async () => {
+      const relative = (id && (await this.track(id, shown)).path) || shown;
       if (!isEditable(relative) || typeof source !== 'string')
         throw Error('只能编辑 HTML 或 Markdown 文档');
       const full = await this.resolve(relative);
@@ -465,9 +600,8 @@ class Workspace {
         ext: backupExt(relative),
       });
       await atomicWrite(full, source);
-      this.index.files[relative].hash = hash(source);
-      await this.persistIndex();
-      return { version: hash(source) };
+      await this.restamp(relative, stampOf(source));
+      return { version: hash(source), path: relative };
     });
   }
   backupDir(relative) {
@@ -513,8 +647,7 @@ class Workspace {
           ext: backupExt(relative),
         });
         await atomicWrite(full, source);
-        this.index.files[relative].hash = hash(source);
-        await this.persistIndex();
+        await this.restamp(relative, stampOf(source));
       }
       return { source, version: hash(source) };
     });
@@ -589,7 +722,7 @@ class Workspace {
       if (isDocument(from) && kindOf(to) !== kindOf(from))
         throw Error(`请保留 ${path.extname(from)} 扩展名`);
       const store = isDocument(from)
-        ? await documentStore.locate(this, src, hash(await fs.readFile(src)), atomicWrite)
+        ? await this.identify(from, src, stampOf(await fs.readFile(src)))
         : null;
       if (store) {
         await documentStore.relocate(this, src, dst, store, atomicWrite);
@@ -597,6 +730,7 @@ class Workspace {
           this.index.files[to] = {
             id: store.entry.id,
             hash: store.entry.hash,
+            size: store.entry.size,
             storage: 'adjacent',
           };
         }
@@ -606,22 +740,9 @@ class Workspace {
           this.index.files[to + key.slice(from.length)] = this.index.files[key];
           delete this.index.files[key];
         }
-      if (this.index.session) {
-        const movedPath = (p) =>
-          p === from || p.startsWith(from + '/') ? to + p.slice(from.length) : p;
-        this.index.session = {
-          paths: this.index.session.paths.map(movedPath),
-          active: movedPath(this.index.session.active),
-          ...(this.index.session.split
-            ? {
-                split: {
-                  left: movedPath(this.index.session.split.left),
-                  right: movedPath(this.index.session.split.right),
-                },
-              }
-            : {}),
-        };
-      }
+      this.mapSession((p) =>
+        p === from || p.startsWith(from + '/') ? to + p.slice(from.length) : p,
+      );
       await this.persistIndex();
       return this.summary();
     });
@@ -707,8 +828,8 @@ class Workspace {
   }
   // Data no document uses any more, by kind: the notes, conversations and backups of files
   // deleted or moved away outside Folio, and note pictures no kept note or conversation
-  // shows. A file renamed outside Folio with its content unchanged finds its notes again
-  // when opened (documentStore.locate), so what it left stays.
+  // shows. What a file left stays while a file in the project may still be it
+  // (movedFiles.find).
   async unused() {
     const metas = await this.metaDirs();
     const indexes = [{ base: this.root, files: this.index.files }];
@@ -724,19 +845,34 @@ class Workspace {
         if (typeof entry?.id !== 'string') continue;
         const full = path.join(base, ...relative.split('/'));
         if (await fs.stat(full).catch(() => null)) live.add(entry.id);
-        else gone.push({ dir: path.dirname(full), id: entry.id, hash: entry.hash });
+        else gone.push({ full, entry });
       }
-    const contents = new Map();
-    for (const g of gone) {
-      if (live.has(g.id) || !g.hash) continue;
-      if (!contents.has(g.dir)) {
-        const hashes = new Set();
-        for (const e of await fs.readdir(g.dir, { withFileTypes: true }).catch(() => []))
-          if (e.isFile() && isDocument(e.name))
-            hashes.add(hash(await fs.readFile(path.join(g.dir, e.name))));
-        contents.set(g.dir, hashes);
-      }
-      if (contents.get(g.dir).has(g.hash)) live.add(g.id);
+    // Each file is read at most once, however many documents are gone.
+    let files;
+    const beside = new Map();
+    for (const { full, entry } of gone) {
+      if (live.has(entry.id) || !entry.hash) continue;
+      files ??= await movedFiles.survey(this);
+      // Folders the file list leaves out count too, and files with notes of their own.
+      const dir = path.dirname(full);
+      if (!beside.has(dir))
+        beside.set(
+          dir,
+          (await fs.readdir(dir).catch(() => [])).map((name) => ({
+            full: path.join(dir, name),
+            kind: kindOf(name),
+          })),
+        );
+      const kind = kindOf(full);
+      for (const file of [...beside.get(dir), ...files])
+        if (file.kind === kind && (await movedFiles.sameContent(file.full, entry, file))) {
+          live.add(entry.id);
+          break;
+        }
+      if (live.has(entry.id)) continue;
+      const was = path.relative(this.root, full).split(path.sep).join('/');
+      const { path: now, likely } = await movedFiles.find(this, entry.id, { was, entry }, files);
+      if (now || likely.length) live.add(entry.id);
     }
     const found = { documents: [], ai: [], backups: [], noteImages: [] };
     // What kept notes and conversations say, for the pictures in them.
@@ -795,7 +931,11 @@ class Workspace {
       if (!relative) throw Error('不能删除项目根目录');
       const full = await this.resolve(relative);
       await trashItem(full);
-      // Keep annotations and index so restoring the file from Trash restores notes too.
+      // Keep annotations and index so restoring the file from Trash restores notes too. Until
+      // then, no other file is taken for it.
+      for (const [key, entry] of Object.entries(this.index.files))
+        if (key === relative || key.startsWith(relative + '/')) entry.trashed = true;
+      await this.persistIndex().catch(() => {});
       return this.summary();
     });
   }
